@@ -1,0 +1,1198 @@
+// =============================================================================
+// schema.prisma — Sistem Akuntansi & Laporan Keuangan Modern
+// Provider  : PostgreSQL
+// ORM       : Prisma v6+
+// Arsitektur: Double-Entry + Multi-Currency + RBAC + Inventory
+//             + Sales (AR) + Purchase (AP) + Tax + Audit Log
+// =============================================================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../lib/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+/// Status aktif/nonaktif untuk User
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  SUSPENDED
+}
+
+/// Tipe akun pada Chart of Accounts (COA)
+enum AccountType {
+  ASSET // Aset (Kas, Piutang, Persediaan, dll)
+  LIABILITY // Kewajiban (Hutang, Utang Pajak, dll)
+  EQUITY // Ekuitas/Modal
+  REVENUE // Pendapatan
+  EXPENSE // Beban/Biaya
+}
+
+/// Sisi normal saldo suatu akun
+enum AccountNormalBalance {
+  DEBIT
+  CREDIT
+}
+
+/// Status posting pada Journal Entry
+enum JournalEntryStatus {
+  DRAFT // Belum diposting, masih bisa diubah
+  POSTED // Sudah diposting, buku besar terpengaruh
+  VOIDED // Dibatalkan (auto-reversing entry dibuat)
+}
+
+/// Tipe item pada inventori
+enum ItemType {
+  PRODUCT // Produk fisik (ada stock)
+  SERVICE // Jasa (tidak ada stock)
+}
+
+/// Status item pada inventori
+enum ItemStatus {
+  ACTIVE
+  INACTIVE
+  DISCONTINUED
+}
+
+/// Tipe pajak
+enum TaxType {
+  VAT // PPN (Value Added Tax / Pajak Pertambahan Nilai)
+  INCOME_TAX // PPh (Pajak Penghasilan) — misal PPh 21, 23
+  WITHHOLDING // Pemotongan/Pemungutan PPh
+  SALES_TAX // Pajak penjualan khusus (PPnBM)
+  CUSTOMS // Bea masuk/keluar
+  OTHER
+}
+
+/// Dasar pengenaan pajak
+enum TaxApplyOn {
+  SUBTOTAL // Sebelum diskon
+  SUBTOTAL_AFTER_DISCOUNT // Setelah diskon (lebih umum)
+}
+
+/// Jenis diskon per baris item
+enum DiscountType {
+  PERCENTAGE // %
+  FIXED_AMOUNT // Nominal tetap dalam currency transaksi
+}
+
+/// Status Sales Order
+enum SalesOrderStatus {
+  DRAFT
+  CONFIRMED // Dikonfirmasi, stok dicadangkan
+  PARTIAL_INVOICED // Sebagian sudah diinvoice
+  FULLY_INVOICED // Semua sudah diinvoice
+  CANCELLED
+}
+
+/// Status Sales Invoice (Faktur Penjualan)
+enum SalesInvoiceStatus {
+  DRAFT
+  SENT // Sudah dikirim ke customer
+  PARTIAL // Dibayar sebagian
+  PAID // Lunas
+  OVERDUE // Melewati jatuh tempo
+  VOIDED // Dibatalkan
+}
+
+/// Status Purchase Order
+enum PurchaseOrderStatus {
+  DRAFT
+  SENT // PO sudah dikirim ke vendor
+  PARTIAL_RECEIVED // Barang diterima sebagian
+  FULLY_RECEIVED // Semua barang diterima
+  PARTIAL_INVOICED
+  FULLY_INVOICED
+  CANCELLED
+}
+
+/// Status Purchase Invoice (Faktur Pembelian dari Vendor)
+enum PurchaseInvoiceStatus {
+  DRAFT
+  APPROVED // Disetujui untuk pembayaran
+  PARTIAL // Dibayar sebagian
+  PAID // Lunas
+  OVERDUE // Melewati jatuh tempo
+  VOIDED
+}
+
+/// Metode pembayaran
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  CHEQUE
+  CREDIT_CARD
+  GIRO
+  VIRTUAL_ACCOUNT
+  OTHER
+}
+
+/// Aksi yang dicatat di Audit Log
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  LOGIN
+  LOGOUT
+  POST // Posting jurnal
+  VOID // Membatalkan transaksi
+  APPROVE
+  REJECT
+  EXPORT
+}
+
+// =============================================================================
+// RBAC — Role-Based Access Control (Disesuaikan untuk Auth.js v5)
+// =============================================================================
+
+/// Tabel pengguna sistem. Setiap user dapat memiliki banyak role.
+model User {
+  id            String     @id @default(cuid())
+  email         String     @unique
+  emailVerified DateTime?  @map("email_verified") // WAJIB untuk Auth.js v5
+  name          String? // Opsional karena profile OAuth/Google bisa kosong saat daftar
+  passwordHash  String?    @map("password_hash") // Opsional agar login Google/OAuth tidak error
+  status        UserStatus @default(ACTIVE)
+  image         String?    @map("image") // Mengikuti standar Auth.js (menggantikan avatarUrl)
+  lastLoginAt   DateTime?  @map("last_login_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relasi Internal Auth.js v5
+  accounts AccountProvider[]
+  sessions Session[]
+
+  // Relasi Bisnis & RBAC Kamu
+  userRoles        UserRole[]
+  journalEntries   JournalEntry[]
+  salesOrders      SalesOrder[]
+  salesInvoices    SalesInvoice[]
+  purchaseOrders   PurchaseOrder[]
+  purchaseInvoices PurchaseInvoice[]
+  auditLogs        AuditLog[]
+  salesPayments    SalesPayment[]
+  purchasePayments PurchasePayment[]
+
+  @@index([email], name: "idx_user_email")
+  @@index([status], name: "idx_user_status")
+  @@map("users")
+}
+
+/// Tabel role/peran (mis: Admin, Accountant, Sales, Purchasing, Viewer)
+model Role {
+  id          String  @id @default(cuid())
+  name        String  @unique
+  description String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  userRoles       UserRole[]
+  rolePermissions RolePermission[]
+
+  @@index([name], name: "idx_role_name")
+  @@map("roles")
+}
+
+/// Tabel izin/permission atomik
+model Permission {
+  id          String  @id @default(cuid())
+  name        String  @unique
+  description String?
+  group       String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  rolePermissions RolePermission[]
+
+  @@index([group], name: "idx_permission_group")
+  @@map("permissions")
+}
+
+/// Pivot table: User <-> Role (Many-to-Many)
+model UserRole {
+  userId     String   @map("user_id")
+  roleId     String   @map("role_id")
+  assignedAt DateTime @default(now()) @map("assigned_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+/// Pivot table: Role <-> Permission (Many-to-Many)
+model RolePermission {
+  roleId       String   @map("role_id")
+  permissionId String   @map("permission_id")
+  assignedAt   DateTime @default(now()) @map("assigned_at")
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+// =============================================================================
+// MODEL ADAPTER WAJIB AUTH.JS V5 (Anti Bentrok dengan COA Accounts)
+// =============================================================================
+
+/// Model penyimpan data OAuth Provider. 
+/// Nama diubah ke AccountProvider agar terisolasi dari COA Account kamu.
+model AccountProvider {
+  id                String  @id @default(cuid())
+  userId            String  @map("user_id")
+  type              String
+  provider          String
+  providerAccountId String  @map("provider_account_id")
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@map("account_providers")
+}
+
+/// Model Session wajib untuk Auth.js v5 jika memakai strategi database session.
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique @map("session_token")
+  userId       String   @map("user_id")
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("sessions")
+}
+
+/// Model VerificationToken wajib untuk fitur Magic Link/Sign In OTP.
+model VerificationToken {
+  identifier String
+  token      String
+  expires    DateTime
+
+  @@id([identifier, token])
+  @@map("verification_tokens")
+}
+
+// =============================================================================
+// MULTI-CURRENCY
+// =============================================================================
+
+/// Daftar mata uang yang digunakan dalam sistem.
+/// Base currency ditentukan via env BASE_CURRENCY_CODE (mis: IDR).
+model Currency {
+  id       String  @id @default(cuid())
+  /// Kode ISO 4217 (mis: IDR, USD, EUR, SGD)
+  code     String  @unique @db.VarChar(10)
+  name     String
+  /// Simbol tampilan (mis: Rp, $, €)
+  symbol   String  @db.VarChar(10)
+  /// Jumlah desimal yang umum digunakan (0 untuk IDR, 2 untuk USD)
+  decimals Int     @default(2)
+  isActive Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  exchangeRates    ExchangeRate[]
+  journalItems     JournalItem[]
+  items            Item[]
+  customers        Customer[]
+  vendors          Vendor[]
+  salesOrders      SalesOrder[]
+  salesInvoices    SalesInvoice[]
+  salesPayments    SalesPayment[]
+  purchaseOrders   PurchaseOrder[]
+  purchaseInvoices PurchaseInvoice[]
+  purchasePayments PurchasePayment[]
+
+  @@index([code], name: "idx_currency_code")
+  @@map("currencies")
+}
+
+/// Riwayat kurs mata uang terhadap base currency pada tanggal tertentu.
+model ExchangeRate {
+  id         String   @id @default(cuid())
+  currencyId String   @map("currency_id")
+  /// Tanggal berlakunya kurs ini
+  rateDate   DateTime @map("rate_date") @db.Date
+  /// Berapa unit base currency per 1 unit foreign currency
+  /// (mis: 1 USD = 15800 IDR → rate = 15800.000000)
+  rate       Decimal  @db.Decimal(20, 6)
+  source     String? // "BI", "Manual", "API"
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  currency Currency @relation(fields: [currencyId], references: [id])
+
+  @@unique([currencyId, rateDate], name: "uq_exchange_rate_currency_date")
+  @@index([rateDate], name: "idx_exchange_rate_date")
+  @@map("exchange_rates")
+}
+
+// =============================================================================
+// TAX — Pajak (PPN, PPh, dll)
+// =============================================================================
+
+/// Definisi tarif pajak yang dapat digunakan pada transaksi penjualan & pembelian.
+/// Satu TaxRate merepresentasikan satu peraturan pajak (mis: "PPN 11%", "PPh 23 Jasa").
+model TaxRate {
+  id          String     @id @default(cuid())
+  /// Kode unik, mis: "PPN11", "PPH23", "PPH4A2"
+  code        String     @unique @db.VarChar(30)
+  name        String
+  description String?
+  type        TaxType
+  /// Rate dalam desimal: 0.11 = 11%, 0.023 = 2.3%
+  rate        Decimal    @db.Decimal(10, 6)
+  /// Apakah pajak ini compound (dikenakan di atas pajak lain)?
+  isCompound  Boolean    @default(false) @map("is_compound")
+  applyOn     TaxApplyOn @default(SUBTOTAL_AFTER_DISCOUNT) @map("apply_on")
+  isActive    Boolean    @default(true) @map("is_active")
+
+  // ─── Akun COA untuk pencatatan pajak ──────────────────────────────────────
+  /// Akun utang pajak keluaran (output VAT) — untuk Sales
+  /// Mis: "2-2100 PPN Keluaran" (LIABILITY)
+  taxPayableAccountId    String? @map("tax_payable_account_id")
+  /// Akun pajak masukan yang dapat diklaim (input VAT) — untuk Purchase
+  /// Mis: "1-1300 PPN Masukan" (ASSET)
+  taxReceivableAccountId String? @map("tax_receivable_account_id")
+  /// Akun beban pajak yang tidak dapat diklaim
+  taxExpenseAccountId    String? @map("tax_expense_account_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  taxPayableAccount    Account? @relation("TaxPayableAccount", fields: [taxPayableAccountId], references: [id])
+  taxReceivableAccount Account? @relation("TaxReceivableAccount", fields: [taxReceivableAccountId], references: [id])
+  taxExpenseAccount    Account? @relation("TaxExpenseAccount", fields: [taxExpenseAccountId], references: [id])
+
+  salesOrderItems      SalesOrderItem[]
+  salesInvoiceItems    SalesInvoiceItem[]
+  purchaseOrderItems   PurchaseOrderItem[]
+  purchaseInvoiceItems PurchaseInvoiceItem[]
+
+  // ─── PERBAIKAN DI SINI ───────────────────────────────────────────────────
+  // Baris "items Item[]" lama telah dihapus dan diganti menjadi 2 relasi ini:
+  salesItems    Item[] @relation("SalesItemTax")
+  purchaseItems Item[] @relation("PurchaseItemTax")
+  // ─────────────────────────────────────────────────────────────────────────
+
+  @@index([type], name: "idx_tax_rate_type")
+  @@index([isActive], name: "idx_tax_rate_active")
+  @@map("tax_rates")
+}
+
+// =============================================================================
+// PAYMENT TERMS
+// =============================================================================
+
+/// Syarat pembayaran yang dapat di-assign ke Customer, Vendor, atau Invoice.
+model PaymentTerm {
+  id           String  @id @default(cuid())
+  name         String  @unique // mis: "NET 30", "2/10 NET 30", "COD"
+  description  String?
+  /// Jumlah hari tempo pembayaran dari tanggal invoice
+  dueDays      Int     @default(30) @map("due_days")
+  /// Diskon early payment (persentase), mis: 2 = 2%
+  discountPct  Decimal @default(0) @map("discount_pct") @db.Decimal(5, 2)
+  /// Jumlah hari untuk mendapat early payment discount
+  discountDays Int     @default(0) @map("discount_days")
+  isActive     Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  customers        Customer[]
+  vendors          Vendor[]
+  salesInvoices    SalesInvoice[]
+  purchaseInvoices PurchaseInvoice[]
+
+  @@map("payment_terms")
+}
+
+// =============================================================================
+// INVENTORY & ITEM CATEGORY
+// =============================================================================
+
+/// Kategori item yang mendukung hierarki (parent-child self-relation).
+model Category {
+  id          String  @id @default(cuid())
+  name        String
+  description String?
+  slug        String  @unique
+  parentId    String? @map("parent_id")
+  sortOrder   Int     @default(0) @map("sort_order")
+  isActive    Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  parent   Category?  @relation("CategoryHierarchy", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryHierarchy")
+  items    Item[]
+
+  @@index([parentId], name: "idx_category_parent")
+  @@index([slug], name: "idx_category_slug")
+  @@map("categories")
+}
+
+/// Item/produk/jasa yang dapat diperjualbelikan atau dicatat dalam transaksi.
+model Item {
+  id          String     @id @default(cuid())
+  sku         String     @unique @db.VarChar(100)
+  name        String
+  description String?
+  type        ItemType   @default(PRODUCT)
+  status      ItemStatus @default(ACTIVE)
+  categoryId  String?    @map("category_id")
+  currencyId  String     @map("currency_id")
+
+  purchasePrice Decimal  @default(0) @map("purchase_price") @db.Decimal(20, 4)
+  salePrice     Decimal  @default(0) @map("sale_price") @db.Decimal(20, 4)
+  stockQuantity Decimal  @default(0) @map("stock_quantity") @db.Decimal(20, 4)
+  unit          String?  @db.VarChar(50)
+  reorderLevel  Decimal? @map("reorder_level") @db.Decimal(20, 4)
+  imageUrl      String?  @map("image_url")
+
+  /// Tax rate default saat item dimasukkan ke sales invoice
+  salesTaxRateId    String? @map("sales_tax_rate_id")
+  /// Tax rate default saat item dimasukkan ke purchase invoice
+  purchaseTaxRateId String? @map("purchase_tax_rate_id")
+
+  // ─── Akun COA ──────────────────────────────────────────────────────────────
+  revenueAccountId   String? @map("revenue_account_id")
+  expenseAccountId   String? @map("expense_account_id")
+  inventoryAccountId String? @map("inventory_account_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relasi Ke Model Lain
+  category         Category? @relation(fields: [categoryId], references: [id])
+  currency         Currency  @relation(fields: [currencyId], references: [id])
+  salesTaxRate     TaxRate?  @relation("SalesItemTax", fields: [salesTaxRateId], references: [id])
+  purchaseTaxRate  TaxRate?  @relation("PurchaseItemTax", fields: [purchaseTaxRateId], references: [id])
+  revenueAccount   Account?  @relation("ItemRevenueAccount", fields: [revenueAccountId], references: [id])
+  expenseAccount   Account?  @relation("ItemExpenseAccount", fields: [expenseAccountId], references: [id])
+  inventoryAccount Account?  @relation("ItemInventoryAccount", fields: [inventoryAccountId], references: [id])
+
+  journalItems         JournalItem[]
+  salesOrderItems      SalesOrderItem[]
+  salesInvoiceItems    SalesInvoiceItem[]
+  purchaseOrderItems   PurchaseOrderItem[]
+  purchaseInvoiceItems PurchaseInvoiceItem[]
+
+  @@index([sku], name: "idx_item_sku")
+  @@index([categoryId], name: "idx_item_category")
+  @@index([status], name: "idx_item_status")
+  @@map("items")
+}
+
+// =============================================================================
+// CHART OF ACCOUNTS — Buku Besar
+// =============================================================================
+
+/// Chart of Accounts (COA) — Daftar semua akun buku besar.
+/// Mendukung hierarki parent-child.
+model Account {
+  id            String               @id @default(cuid())
+  code          String               @unique @db.VarChar(50)
+  name          String
+  description   String?
+  type          AccountType
+  normalBalance AccountNormalBalance @map("normal_balance")
+  parentId      String?              @map("parent_id")
+  /// false = akun header/induk, tidak bisa langsung di-debit/kredit
+  isLeaf        Boolean              @default(true) @map("is_leaf")
+  isActive      Boolean              @default(true) @map("is_active")
+  sortOrder     Int                  @default(0) @map("sort_order")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  parent   Account?  @relation("AccountHierarchy", fields: [parentId], references: [id])
+  children Account[] @relation("AccountHierarchy")
+
+  journalItems     JournalItem[]
+  itemsAsRevenue   Item[]        @relation("ItemRevenueAccount")
+  itemsAsExpense   Item[]        @relation("ItemExpenseAccount")
+  itemsAsInventory Item[]        @relation("ItemInventoryAccount")
+
+  // Tax account relations
+  taxRatesAsPayable    TaxRate[] @relation("TaxPayableAccount")
+  taxRatesAsReceivable TaxRate[] @relation("TaxReceivableAccount")
+  taxRatesAsExpense    TaxRate[] @relation("TaxExpenseAccount")
+
+  // AR / AP relations
+  customersAsReceivable Customer[] @relation("CustomerReceivableAccount")
+  vendorsAsPayable      Vendor[]   @relation("VendorPayableAccount")
+
+  @@index([code], name: "idx_account_code")
+  @@index([type], name: "idx_account_type")
+  @@index([parentId], name: "idx_account_parent")
+  @@map("accounts")
+}
+
+// =============================================================================
+// DOUBLE-ENTRY BOOKKEEPING — Jurnal
+// =============================================================================
+
+/// Journal Entry — Header dari setiap transaksi keuangan.
+/// INVARIANT: Sum(debit) == Sum(kredit) — dijaga di application layer.
+model JournalEntry {
+  id             String             @id @default(cuid())
+  refNumber      String             @unique @map("ref_number") @db.VarChar(100)
+  entryDate      DateTime           @map("entry_date") @db.Date
+  description    String
+  status         JournalEntryStatus @default(DRAFT)
+  notes          String?
+  sourceDocument String?            @map("source_document")
+  createdById    String             @map("created_by_id")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  postedAt  DateTime? @map("posted_at")
+
+  createdBy    User          @relation(fields: [createdById], references: [id])
+  journalItems JournalItem[]
+
+  // Back-references dari transaksi yang men-generate jurnal ini
+  salesInvoice    SalesInvoice?
+  salesPayment    SalesPayment?
+  purchaseInvoice PurchaseInvoice?
+  purchasePayment PurchasePayment?
+
+  @@index([refNumber], name: "idx_journal_entry_ref")
+  @@index([entryDate], name: "idx_journal_entry_date")
+  @@index([status], name: "idx_journal_entry_status")
+  @@index([createdById], name: "idx_journal_entry_created_by")
+  @@map("journal_entries")
+}
+
+/// Journal Item — Baris detail debit/kredit.
+/// Multi-currency: menyimpan nilai original + konversi ke base currency.
+model JournalItem {
+  id             String  @id @default(cuid())
+  journalEntryId String  @map("journal_entry_id")
+  accountId      String  @map("account_id")
+  description    String?
+  itemId         String? @map("item_id")
+
+  // Nilai dalam BASE currency
+  debitAmount  Decimal @default(0) @map("debit_amount") @db.Decimal(20, 4)
+  creditAmount Decimal @default(0) @map("credit_amount") @db.Decimal(20, 4)
+
+  // Multi-currency
+  currencyId     String  @map("currency_id")
+  exchangeRate   Decimal @default(1) @map("exchange_rate") @db.Decimal(20, 6)
+  debitOriginal  Decimal @default(0) @map("debit_original") @db.Decimal(20, 4)
+  creditOriginal Decimal @default(0) @map("credit_original") @db.Decimal(20, 4)
+
+  sortOrder Int @default(0) @map("sort_order")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  journalEntry JournalEntry @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
+  account      Account      @relation(fields: [accountId], references: [id])
+  currency     Currency     @relation(fields: [currencyId], references: [id])
+  item         Item?        @relation(fields: [itemId], references: [id])
+
+  @@index([journalEntryId], name: "idx_journal_item_entry")
+  @@index([accountId], name: "idx_journal_item_account")
+  @@index([currencyId], name: "idx_journal_item_currency")
+  @@map("journal_items")
+}
+
+// =============================================================================
+// CUSTOMER — Master Data Pelanggan
+// =============================================================================
+
+/// Master data pelanggan / customer.
+model Customer {
+  id   String @id @default(cuid())
+  /// Kode customer unik, mis: "CUST-0001"
+  code String @unique @db.VarChar(30)
+  name String
+
+  // ─── Kontak ────────────────────────────────────────────────────────────────
+  email         String? @db.VarChar(200)
+  phone         String? @db.VarChar(30)
+  fax           String? @db.VarChar(30)
+  website       String? @db.VarChar(200)
+  contactPerson String? @map("contact_person")
+
+  // ─── Alamat ────────────────────────────────────────────────────────────────
+  addressLine1 String? @map("address_line1")
+  addressLine2 String? @map("address_line2")
+  city         String? @db.VarChar(100)
+  state        String? @db.VarChar(100)
+  postalCode   String? @map("postal_code") @db.VarChar(20)
+  country      String? @default("ID") @db.VarChar(5)
+
+  // ─── Pajak ─────────────────────────────────────────────────────────────────
+  /// NPWP / Tax Identification Number
+  taxNumber  String? @map("tax_number") @db.VarChar(50)
+  /// Nama penanggung pajak (untuk faktur pajak)
+  taxName    String? @map("tax_name")
+  taxAddress String? @map("tax_address")
+  /// Apakah customer ini PKP (Pengusaha Kena Pajak)?
+  isTaxable  Boolean @default(false) @map("is_taxable")
+
+  // ─── Terms & Limits ────────────────────────────────────────────────────────
+  currencyId    String  @map("currency_id")
+  paymentTermId String? @map("payment_term_id")
+  creditLimit   Decimal @default(0) @map("credit_limit") @db.Decimal(20, 4)
+
+  // ─── COA ───────────────────────────────────────────────────────────────────
+  /// Akun Piutang Usaha untuk customer ini
+  receivableAccountId String? @map("receivable_account_id")
+
+  notes    String?
+  isActive Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  currency          Currency     @relation(fields: [currencyId], references: [id])
+  paymentTerm       PaymentTerm? @relation(fields: [paymentTermId], references: [id])
+  receivableAccount Account?     @relation("CustomerReceivableAccount", fields: [receivableAccountId], references: [id])
+
+  salesOrders   SalesOrder[]
+  salesInvoices SalesInvoice[]
+
+  @@index([code], name: "idx_customer_code")
+  @@index([name], name: "idx_customer_name")
+  @@index([isActive], name: "idx_customer_active")
+  @@map("customers")
+}
+
+// =============================================================================
+// PENJUALAN — Sales Order & Invoice
+// =============================================================================
+
+/// Sales Order — Pesanan penjualan dari customer.
+/// Bisa menjadi sumber (referensi) satu atau lebih Sales Invoice.
+model SalesOrder {
+  id           String           @id @default(cuid())
+  soNumber     String           @unique @map("so_number") @db.VarChar(50)
+  customerId   String           @map("customer_id")
+  currencyId   String           @map("currency_id")
+  /// Kurs saat SO dibuat
+  exchangeRate Decimal          @default(1) @map("exchange_rate") @db.Decimal(20, 6)
+  orderDate    DateTime         @map("order_date") @db.Date
+  expectedDate DateTime?        @map("expected_date") @db.Date
+  status       SalesOrderStatus @default(DRAFT)
+  notes        String?
+  internalNote String?          @map("internal_note")
+  reference    String?          @db.VarChar(100) // PO number dari customer
+
+  // ─── Totals (di-cache, dihitung dari items) ────────────────────────────────
+  subtotalAmount Decimal @default(0) @map("subtotal_amount") @db.Decimal(20, 4)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(20, 4)
+  taxAmount      Decimal @default(0) @map("tax_amount") @db.Decimal(20, 4)
+  totalAmount    Decimal @default(0) @map("total_amount") @db.Decimal(20, 4)
+
+  createdById String   @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  customer  Customer @relation(fields: [customerId], references: [id])
+  currency  Currency @relation(fields: [currencyId], references: [id])
+  createdBy User     @relation(fields: [createdById], references: [id])
+
+  items         SalesOrderItem[]
+  salesInvoices SalesInvoice[]
+
+  @@index([soNumber], name: "idx_so_number")
+  @@index([customerId], name: "idx_so_customer")
+  @@index([status], name: "idx_so_status")
+  @@index([orderDate], name: "idx_so_date")
+  @@map("sales_orders")
+}
+
+/// Baris item pada Sales Order.
+model SalesOrderItem {
+  id           String  @id @default(cuid())
+  salesOrderId String  @map("sales_order_id")
+  itemId       String  @map("item_id")
+  description  String?
+  sortOrder    Int     @default(0) @map("sort_order")
+
+  quantity  Decimal @db.Decimal(20, 4)
+  unitPrice Decimal @map("unit_price") @db.Decimal(20, 4)
+
+  discountType   DiscountType @default(PERCENTAGE) @map("discount_type")
+  discountValue  Decimal      @default(0) @map("discount_value") @db.Decimal(20, 4)
+  discountAmount Decimal      @default(0) @map("discount_amount") @db.Decimal(20, 4)
+
+  /// Jumlah yang sudah diinvoice (untuk tracking partial invoicing)
+  invoicedQuantity Decimal @default(0) @map("invoiced_quantity") @db.Decimal(20, 4)
+
+  taxRateId   String? @map("tax_rate_id")
+  taxAmount   Decimal @default(0) @map("tax_amount") @db.Decimal(20, 4)
+  subtotal    Decimal @default(0) @db.Decimal(20, 4) // qty * unit_price - discount
+  totalAmount Decimal @default(0) @map("total_amount") @db.Decimal(20, 4) // subtotal + tax
+
+  salesOrder SalesOrder @relation(fields: [salesOrderId], references: [id], onDelete: Cascade)
+  item       Item       @relation(fields: [itemId], references: [id])
+  taxRate    TaxRate?   @relation(fields: [taxRateId], references: [id])
+
+  @@index([salesOrderId], name: "idx_soi_so")
+  @@index([itemId], name: "idx_soi_item")
+  @@map("sales_order_items")
+}
+
+/// Sales Invoice (Faktur Penjualan) — dokumen tagihan ke customer.
+/// Saat di-POST, sistem otomatis membuat JournalEntry:
+///   DR  Piutang Usaha (AR)
+///   CR  Pendapatan (per item)
+///   CR  Utang PPN Keluaran (tax amount)
+model SalesInvoice {
+  id            String             @id @default(cuid())
+  invoiceNumber String             @unique @map("invoice_number") @db.VarChar(50)
+  /// Referensi ke Sales Order (opsional — bisa invoice langsung tanpa SO)
+  salesOrderId  String?            @map("sales_order_id")
+  customerId    String             @map("customer_id")
+  currencyId    String             @map("currency_id")
+  exchangeRate  Decimal            @default(1) @map("exchange_rate") @db.Decimal(20, 6)
+  invoiceDate   DateTime           @map("invoice_date") @db.Date
+  dueDate       DateTime           @map("due_date") @db.Date
+  status        SalesInvoiceStatus @default(DRAFT)
+  paymentTermId String?            @map("payment_term_id")
+
+  notes        String?
+  internalNote String? @map("internal_note")
+
+  // ─── Totals ────────────────────────────────────────────────────────────────
+  subtotalAmount Decimal @default(0) @map("subtotal_amount") @db.Decimal(20, 4)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(20, 4)
+  taxAmount      Decimal @default(0) @map("tax_amount") @db.Decimal(20, 4)
+  totalAmount    Decimal @default(0) @map("total_amount") @db.Decimal(20, 4)
+  paidAmount     Decimal @default(0) @map("paid_amount") @db.Decimal(20, 4)
+  /// totalAmount - paidAmount
+  balanceDue     Decimal @default(0) @map("balance_due") @db.Decimal(20, 4)
+
+  // ─── Nomor Faktur Pajak (e-Faktur) ────────────────────────────────────────
+  taxInvoiceNumber String?   @map("tax_invoice_number") @db.VarChar(30)
+  taxInvoiceDate   DateTime? @map("tax_invoice_date") @db.Date
+
+  /// JournalEntry yang di-generate saat invoice di-POST
+  journalEntryId String? @unique @map("journal_entry_id")
+
+  createdById String    @map("created_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  postedAt    DateTime? @map("posted_at")
+
+  salesOrder   SalesOrder?   @relation(fields: [salesOrderId], references: [id])
+  customer     Customer      @relation(fields: [customerId], references: [id])
+  currency     Currency      @relation(fields: [currencyId], references: [id])
+  paymentTerm  PaymentTerm?  @relation(fields: [paymentTermId], references: [id])
+  journalEntry JournalEntry? @relation(fields: [journalEntryId], references: [id])
+  createdBy    User          @relation(fields: [createdById], references: [id])
+
+  items    SalesInvoiceItem[]
+  payments SalesPayment[]
+
+  @@index([invoiceNumber], name: "idx_si_number")
+  @@index([customerId], name: "idx_si_customer")
+  @@index([status], name: "idx_si_status")
+  @@index([invoiceDate], name: "idx_si_date")
+  @@index([dueDate], name: "idx_si_due_date")
+  @@map("sales_invoices")
+}
+
+/// Baris item pada Sales Invoice.
+model SalesInvoiceItem {
+  id             String  @id @default(cuid())
+  salesInvoiceId String  @map("sales_invoice_id")
+  itemId         String? @map("item_id")
+  /// Deskripsi bebas (override dari item name, atau untuk non-item lines)
+  description    String
+  sortOrder      Int     @default(0) @map("sort_order")
+
+  quantity  Decimal @db.Decimal(20, 4)
+  unitPrice Decimal @map("unit_price") @db.Decimal(20, 4)
+
+  discountType   DiscountType @default(PERCENTAGE) @map("discount_type")
+  discountValue  Decimal      @default(0) @map("discount_value") @db.Decimal(20, 4)
+  discountAmount Decimal      @default(0) @map("discount_amount") @db.Decimal(20, 4)
+
+  taxRateId   String? @map("tax_rate_id")
+  taxAmount   Decimal @default(0) @map("tax_amount") @db.Decimal(20, 4)
+  subtotal    Decimal @default(0) @db.Decimal(20, 4)
+  totalAmount Decimal @default(0) @map("total_amount") @db.Decimal(20, 4)
+
+  /// COA akun pendapatan untuk baris ini (override dari item default)
+  revenueAccountId String? @map("revenue_account_id")
+
+  salesInvoice SalesInvoice @relation(fields: [salesInvoiceId], references: [id], onDelete: Cascade)
+  item         Item?        @relation(fields: [itemId], references: [id])
+  taxRate      TaxRate?     @relation(fields: [taxRateId], references: [id])
+
+  @@index([salesInvoiceId], name: "idx_sii_invoice")
+  @@map("sales_invoice_items")
+}
+
+/// Pembayaran yang diterima dari customer (pelunasan Sales Invoice).
+/// Saat di-POST, sistem membuat JournalEntry:
+///   DR  Kas/Bank
+///   CR  Piutang Usaha (AR)
+model SalesPayment {
+  id             String        @id @default(cuid())
+  paymentNumber  String        @unique @map("payment_number") @db.VarChar(50)
+  salesInvoiceId String        @map("sales_invoice_id")
+  currencyId     String        @map("currency_id")
+  exchangeRate   Decimal       @default(1) @map("exchange_rate") @db.Decimal(20, 6)
+  paymentDate    DateTime      @map("payment_date") @db.Date
+  method         PaymentMethod @default(BANK_TRANSFER)
+  /// Jumlah dalam mata uang transaksi
+  amount         Decimal       @db.Decimal(20, 4)
+  /// Jumlah dalam base currency
+  amountInBase   Decimal       @map("amount_in_base") @db.Decimal(20, 4)
+  /// Referensi eksternal: nomor transfer, nomor cek, dsb.
+  reference      String?       @db.VarChar(100)
+  notes          String?
+
+  /// JournalEntry yang di-generate saat payment di-POST
+  journalEntryId String? @unique @map("journal_entry_id")
+
+  createdById String   @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  salesInvoice SalesInvoice  @relation(fields: [salesInvoiceId], references: [id])
+  currency     Currency      @relation(fields: [currencyId], references: [id])
+  journalEntry JournalEntry? @relation(fields: [journalEntryId], references: [id])
+  createdBy    User          @relation(fields: [createdById], references: [id])
+
+  @@index([salesInvoiceId], name: "idx_sp_invoice")
+  @@index([paymentDate], name: "idx_sp_date")
+  @@map("sales_payments")
+}
+
+// =============================================================================
+// VENDOR — Master Data Pemasok
+// =============================================================================
+
+/// Master data vendor / supplier.
+model Vendor {
+  id   String @id @default(cuid())
+  code String @unique @db.VarChar(30)
+  name String
+
+  // ─── Kontak ────────────────────────────────────────────────────────────────
+  email         String? @db.VarChar(200)
+  phone         String? @db.VarChar(30)
+  fax           String? @db.VarChar(30)
+  website       String? @db.VarChar(200)
+  contactPerson String? @map("contact_person")
+
+  // ─── Alamat ────────────────────────────────────────────────────────────────
+  addressLine1 String? @map("address_line1")
+  addressLine2 String? @map("address_line2")
+  city         String? @db.VarChar(100)
+  state        String? @db.VarChar(100)
+  postalCode   String? @map("postal_code") @db.VarChar(20)
+  country      String? @default("ID") @db.VarChar(5)
+
+  // ─── Pajak ─────────────────────────────────────────────────────────────────
+  taxNumber String? @map("tax_number") @db.VarChar(50)
+  taxName   String? @map("tax_name")
+  isTaxable Boolean @default(false) @map("is_taxable")
+
+  // ─── Terms ─────────────────────────────────────────────────────────────────
+  currencyId    String  @map("currency_id")
+  paymentTermId String? @map("payment_term_id")
+
+  // ─── COA ───────────────────────────────────────────────────────────────────
+  /// Akun Hutang Usaha untuk vendor ini
+  payableAccountId String? @map("payable_account_id")
+
+  notes    String?
+  isActive Boolean @default(true) @map("is_active")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  currency       Currency     @relation(fields: [currencyId], references: [id])
+  paymentTerm    PaymentTerm? @relation(fields: [paymentTermId], references: [id])
+  payableAccount Account?     @relation("VendorPayableAccount", fields: [payableAccountId], references: [id])
+
+  purchaseOrders   PurchaseOrder[]
+  purchaseInvoices PurchaseInvoice[]
+
+  @@index([code], name: "idx_vendor_code")
+  @@index([name], name: "idx_vendor_name")
+  @@index([isActive], name: "idx_vendor_active")
+  @@map("vendors")
+}
+
+// =============================================================================
+// PEMBELIAN — Purchase Order & Invoice
+// =============================================================================
+
+/// Purchase Order — Pesanan pembelian ke vendor.
+model PurchaseOrder {
+  id             String              @id @default(cuid())
+  poNumber       String              @unique @map("po_number") @db.VarChar(50)
+  vendorId       String              @map("vendor_id")
+  currencyId     String              @map("currency_id")
+  exchangeRate   Decimal             @default(1) @map("exchange_rate") @db.Decimal(20, 6)
+  orderDate      DateTime            @map("order_date") @db.Date
+  expectedDate   DateTime?           @map("expected_date") @db.Date
+  status         PurchaseOrderStatus @default(DRAFT)
+  notes          String?
+  internalNote   String?             @map("internal_note")
+  /// Nomor referensi quotation dari vendor
+  vendorQuoteRef String?             @map("vendor_quote_ref") @db.VarChar(100)
+
+  // ─── Totals ────────────────────────────────────────────────────────────────
+  subtotalAmount Decimal @default(0) @map("subtotal_amount") @db.Decimal(20, 4)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(20, 4)
+  taxAmount      Decimal @default(0) @map("tax_amount") @db.Decimal(20, 4)
+  totalAmount    Decimal @default(0) @map("total_amount") @db.Decimal(20, 4)
+
+  createdById String   @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  vendor    Vendor   @relation(fields: [vendorId], references: [id])
+  currency  Currency @relation(fields: [currencyId], references: [id])
+  createdBy User     @relation(fields: [createdById], references: [id])
+
+  items            PurchaseOrderItem[]
+  purchaseInvoices PurchaseInvoice[]
+
+  @@index([poNumber], name: "idx_po_number")
+  @@index([vendorId], name: "idx_po_vendor")
+  @@index([status], name: "idx_po_status")
+  @@index([orderDate], name: "idx_po_date")
+  @@map("purchase_orders")
+}
+
+/// Baris item pada Purchase Order.
+model PurchaseOrderItem {
+  id              String  @id @default(cuid())
+  purchaseOrderId String  @map("purchase_order_id")
+  itemId          String  @map("item_id")
+  description     String?
+  sortOrder       Int     @default(0) @map("sort_order")
+
+  quantity         Decimal      @db.Decimal(20, 4)
+  unitPrice        Decimal      @map("unit_price") @db.Decimal(20, 4)
+  discountType     DiscountType @default(PERCENTAGE) @map("discount_type")
+  discountValue    Decimal      @default(0) @map("discount_value") @db.Decimal(20, 4)
+  discountAmount   Decimal      @default(0) @map("discount_amount") @db.Decimal(20, 4)
+  /// Jumlah yang sudah diterima (untuk GRN tracking)
+  receivedQuantity Decimal      @default(0) @map("received_quantity") @db.Decimal(20, 4)
+  /// Jumlah yang sudah diinvoice
+  invoicedQuantity Decimal      @default(0) @map("invoiced_quantity") @db.Decimal(20, 4)
+
+  taxRateId   String? @map("tax_rate_id")
+  taxAmount   Decimal @default(0) @map("tax_amount") @db.Decimal(20, 4)
+  subtotal    Decimal @default(0) @db.Decimal(20, 4)
+  totalAmount Decimal @default(0) @map("total_amount") @db.Decimal(20, 4)
+
+  purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  item          Item          @relation(fields: [itemId], references: [id])
+  taxRate       TaxRate?      @relation(fields: [taxRateId], references: [id])
+
+  @@index([purchaseOrderId], name: "idx_poi_po")
+  @@index([itemId], name: "idx_poi_item")
+  @@map("purchase_order_items")
+}
+
+/// Purchase Invoice (Faktur dari Vendor) — tagihan yang harus dibayar.
+/// Saat di-POST, sistem otomatis membuat JournalEntry:
+///   DR  Beban / Persediaan (per item)
+///   DR  PPN Masukan / pajak yang bisa diklaim (tax amount)
+///   CR  Hutang Usaha (AP)
+model PurchaseInvoice {
+  id              String                @id @default(cuid())
+  invoiceNumber   String                @unique @map("invoice_number") @db.VarChar(50)
+  /// Nomor faktur asli dari vendor
+  vendorInvoiceNo String?               @map("vendor_invoice_no") @db.VarChar(100)
+  purchaseOrderId String?               @map("purchase_order_id")
+  vendorId        String                @map("vendor_id")
+  currencyId      String                @map("currency_id")
+  exchangeRate    Decimal               @default(1) @map("exchange_rate") @db.Decimal(20, 6)
+  invoiceDate     DateTime              @map("invoice_date") @db.Date
+  dueDate         DateTime              @map("due_date") @db.Date
+  status          PurchaseInvoiceStatus @default(DRAFT)
+  paymentTermId   String?               @map("payment_term_id")
+
+  notes        String?
+  internalNote String? @map("internal_note")
+
+  // ─── Totals ────────────────────────────────────────────────────────────────
+  subtotalAmount Decimal @default(0) @map("subtotal_amount") @db.Decimal(20, 4)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(20, 4)
+  taxAmount      Decimal @default(0) @map("tax_amount") @db.Decimal(20, 4)
+  totalAmount    Decimal @default(0) @map("total_amount") @db.Decimal(20, 4)
+  paidAmount     Decimal @default(0) @map("paid_amount") @db.Decimal(20, 4)
+  balanceDue     Decimal @default(0) @map("balance_due") @db.Decimal(20, 4)
+
+  /// JournalEntry yang di-generate saat invoice di-POST
+  journalEntryId String? @unique @map("journal_entry_id")
+
+  createdById String    @map("created_by_id")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  postedAt    DateTime? @map("posted_at")
+
+  purchaseOrder PurchaseOrder? @relation(fields: [purchaseOrderId], references: [id])
+  vendor        Vendor         @relation(fields: [vendorId], references: [id])
+  currency      Currency       @relation(fields: [currencyId], references: [id])
+  paymentTerm   PaymentTerm?   @relation(fields: [paymentTermId], references: [id])
+  journalEntry  JournalEntry?  @relation(fields: [journalEntryId], references: [id])
+  createdBy     User           @relation(fields: [createdById], references: [id])
+
+  items    PurchaseInvoiceItem[]
+  payments PurchasePayment[]
+
+  @@index([invoiceNumber], name: "idx_pi_number")
+  @@index([vendorId], name: "idx_pi_vendor")
+  @@index([status], name: "idx_pi_status")
+  @@index([invoiceDate], name: "idx_pi_date")
+  @@index([dueDate], name: "idx_pi_due_date")
+  @@map("purchase_invoices")
+}
+
+/// Baris item pada Purchase Invoice.
+model PurchaseInvoiceItem {
+  id                String  @id @default(cuid())
+  purchaseInvoiceId String  @map("purchase_invoice_id")
+  itemId            String? @map("item_id")
+  description       String
+  sortOrder         Int     @default(0) @map("sort_order")
+
+  quantity       Decimal      @db.Decimal(20, 4)
+  unitPrice      Decimal      @map("unit_price") @db.Decimal(20, 4)
+  discountType   DiscountType @default(PERCENTAGE) @map("discount_type")
+  discountValue  Decimal      @default(0) @map("discount_value") @db.Decimal(20, 4)
+  discountAmount Decimal      @default(0) @map("discount_amount") @db.Decimal(20, 4)
+
+  taxRateId   String? @map("tax_rate_id")
+  taxAmount   Decimal @default(0) @map("tax_amount") @db.Decimal(20, 4)
+  subtotal    Decimal @default(0) @db.Decimal(20, 4)
+  totalAmount Decimal @default(0) @map("total_amount") @db.Decimal(20, 4)
+
+  /// COA akun beban/persediaan untuk baris ini (override dari item default)
+  expenseAccountId String? @map("expense_account_id")
+
+  purchaseInvoice PurchaseInvoice @relation(fields: [purchaseInvoiceId], references: [id], onDelete: Cascade)
+  item            Item?           @relation(fields: [itemId], references: [id])
+  taxRate         TaxRate?        @relation(fields: [taxRateId], references: [id])
+
+  @@index([purchaseInvoiceId], name: "idx_pii_invoice")
+  @@map("purchase_invoice_items")
+}
+
+/// Pembayaran ke vendor (pelunasan Purchase Invoice).
+/// Saat di-POST, sistem membuat JournalEntry:
+///   DR  Hutang Usaha (AP)
+///   CR  Kas/Bank
+model PurchasePayment {
+  id                String        @id @default(cuid())
+  paymentNumber     String        @unique @map("payment_number") @db.VarChar(50)
+  purchaseInvoiceId String        @map("purchase_invoice_id")
+  currencyId        String        @map("currency_id")
+  exchangeRate      Decimal       @default(1) @map("exchange_rate") @db.Decimal(20, 6)
+  paymentDate       DateTime      @map("payment_date") @db.Date
+  method            PaymentMethod @default(BANK_TRANSFER)
+  amount            Decimal       @db.Decimal(20, 4)
+  amountInBase      Decimal       @map("amount_in_base") @db.Decimal(20, 4)
+  reference         String?       @db.VarChar(100)
+  notes             String?
+
+  /// JournalEntry yang di-generate saat payment di-POST
+  journalEntryId String? @unique @map("journal_entry_id")
+
+  createdById String   @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  purchaseInvoice PurchaseInvoice @relation(fields: [purchaseInvoiceId], references: [id])
+  currency        Currency        @relation(fields: [currencyId], references: [id])
+  journalEntry    JournalEntry?   @relation(fields: [journalEntryId], references: [id])
+  createdBy       User            @relation(fields: [createdById], references: [id])
+
+  @@index([purchaseInvoiceId], name: "idx_pp_invoice")
+  @@index([paymentDate], name: "idx_pp_date")
+  @@map("purchase_payments")
+}
+
+// =============================================================================
+// AUDIT LOG — Jejak Perubahan Data
+// =============================================================================
+
+/// Audit Log generik — merekam semua perubahan penting di sistem.
+/// TIDAK ada foreign key ke tabel lain agar log tetap tersimpan meski record dihapus.
+/// Tulis via service layer atau Prisma middleware ($extends).
+model AuditLog {
+  id String @id @default(cuid())
+
+  // ─── Siapa ─────────────────────────────────────────────────────────────────
+  userId    String? @map("user_id") // nullable: sistem/job bisa menulis log
+  userEmail String? @map("user_email") // disimpan langsung agar tidak hilang bila user dihapus
+
+  // ─── Apa yang dilakukan ────────────────────────────────────────────────────
+  action AuditAction
+
+  // ─── Pada record mana ──────────────────────────────────────────────────────
+  /// Nama model Prisma, mis: "User", "SalesInvoice", "JournalEntry"
+  modelName String @map("model_name") @db.VarChar(100)
+  /// ID record yang diubah
+  recordId  String @map("record_id")
+
+  // ─── Data perubahan ────────────────────────────────────────────────────────
+  /// State sebelum perubahan (null untuk CREATE)
+  before Json? @db.JsonB
+  /// State setelah perubahan (null untuk DELETE)
+  after  Json? @db.JsonB
+  /// Hanya field yang berubah: { fieldName: { from: oldVal, to: newVal } }
+  diff   Json? @db.JsonB
+
+  // ─── Konteks request ───────────────────────────────────────────────────────
+  ipAddress String? @map("ip_address") @db.VarChar(45)
+  userAgent String? @map("user_agent") @db.VarChar(500)
+  /// Informasi tambahan: mis. { reason: "User request", batchId: "..." }
+  metadata  Json?   @db.JsonB
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([modelName, recordId], name: "idx_audit_model_record")
+  @@index([userId], name: "idx_audit_user")
+  @@index([action], name: "idx_audit_action")
+  @@index([createdAt], name: "idx_audit_created_at")
+  @@map("audit_logs")
+}
